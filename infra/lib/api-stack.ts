@@ -4,6 +4,7 @@ import { Construct } from 'constructs';
 import * as apigw from 'aws-cdk-lib/aws-apigateway';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { NodejsFunction, NodejsFunctionProps } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
@@ -55,16 +56,39 @@ export class ApiStack extends cdk.Stack {
     const meFn = new NodejsFunction(this, 'MeFn', fnDefaults('me'));
     const notesReadFn = new NodejsFunction(this, 'NotesReadFn', fnDefaults('notes-read'));
     const notesWriteFn = new NodejsFunction(this, 'NotesWriteFn', fnDefaults('notes-write'));
+    const sharesFn = new NodejsFunction(this, 'SharesFn', {
+      ...fnDefaults('shares'),
+      environment: {
+        ALLOWED_ORIGINS: allowedOrigins.join(','),
+        TABLE_NAME: props.notesTable.tableName,
+        USER_POOL_ID: props.userPool.userPoolId,
+      },
+    });
 
-    // Least privilege, function by function. The read path cannot write; the
-    // write path cannot read (ownership checks run as DynamoDB condition
-    // expressions inside the write call itself). Neither can Scan.
-    props.notesTable.grant(notesReadFn, 'dynamodb:GetItem', 'dynamodb:Query');
+    // Least privilege, function by function: the read path cannot write;
+    // the write path reads only to authorize; only the shares function can
+    // look up users — and none of them can Scan.
+    props.notesTable.grant(notesReadFn, 'dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:BatchGetItem');
     props.notesTable.grant(
       notesWriteFn,
+      'dynamodb:GetItem',
+      'dynamodb:Query',
       'dynamodb:PutItem',
       'dynamodb:UpdateItem',
       'dynamodb:DeleteItem',
+    );
+    props.notesTable.grant(
+      sharesFn,
+      'dynamodb:GetItem',
+      'dynamodb:Query',
+      'dynamodb:PutItem',
+      'dynamodb:DeleteItem',
+    );
+    sharesFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['cognito-idp:ListUsers'],
+        resources: [props.userPool.userPoolArn],
+      }),
     );
 
     const api = new apigw.RestApi(this, 'NotesApi', {
@@ -112,6 +136,13 @@ export class ApiStack extends cdk.Stack {
     note.addMethod('GET', new apigw.LambdaIntegration(notesReadFn), authorized);
     note.addMethod('PUT', new apigw.LambdaIntegration(notesWriteFn), authorized);
     note.addMethod('DELETE', new apigw.LambdaIntegration(notesWriteFn), authorized);
+
+    const shares = note.addResource('shares');
+    shares.addMethod('GET', new apigw.LambdaIntegration(sharesFn), authorized);
+    shares.addMethod('PUT', new apigw.LambdaIntegration(sharesFn), authorized);
+    shares
+      .addResource('{userId}')
+      .addMethod('DELETE', new apigw.LambdaIntegration(sharesFn), authorized);
 
     this.apiUrl = api.url;
     new cdk.CfnOutput(this, 'ApiUrl', { value: api.url });

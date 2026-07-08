@@ -1,39 +1,28 @@
-import { useState } from 'react';
 import { useAuth } from 'react-oidc-context';
 import type { AppConfig } from './config';
+import { NotesPage } from './NotesPage';
 
 export function App({ config }: { config: AppConfig }) {
   const auth = useAuth();
-  const [meResult, setMeResult] = useState<string>('');
 
   if (auth.isLoading) {
-    return <main>Loading session…</main>;
+    return <main className="center">Loading session…</main>;
   }
   if (auth.error) {
-    return <main className="error">Auth error: {auth.error.message}</main>;
+    return <main className="center error">Auth error: {auth.error.message}</main>;
   }
 
   if (!auth.isAuthenticated) {
     return (
-      <main>
+      <main className="center">
         <h1>Secure Notes</h1>
         <p>Private notes with per-user sharing. Sign in to continue.</p>
-        <button onClick={() => void auth.signinRedirect()}>Sign in</button>
+        <button className="primary" onClick={() => void auth.signinRedirect()}>
+          Sign in
+        </button>
       </main>
     );
   }
-
-  const callMe = async () => {
-    setMeResult('…');
-    try {
-      const res = await fetch(`${config.apiUrl}me`, {
-        headers: { Authorization: `Bearer ${auth.user?.id_token}` },
-      });
-      setMeResult(`HTTP ${res.status}\n${JSON.stringify(await res.json(), null, 2)}`);
-    } catch (err) {
-      setMeResult(String(err));
-    }
-  };
 
   const signOut = async () => {
     // Clear the local session, then end the Cognito hosted-UI session too —
@@ -46,16 +35,15 @@ export function App({ config }: { config: AppConfig }) {
   };
 
   return (
-    <main>
-      <h1>Secure Notes</h1>
-      <p>
-        Signed in as <strong>{auth.user?.profile.email}</strong>
-      </p>
-      <div className="actions">
-        <button onClick={() => void callMe()}>Call GET /me</button>
-        <button onClick={() => void signOut()}>Sign out</button>
-      </div>
-      {meResult && <pre>{meResult}</pre>}
-    </main>
+    <>
+      <header>
+        <h1>Secure Notes</h1>
+        <div>
+          <span className="user-email">{auth.user?.profile.email}</span>
+          <button onClick={() => void signOut()}>Sign out</button>
+        </div>
+      </header>
+      <NotesPage config={config} />
+    </>
   );
 }

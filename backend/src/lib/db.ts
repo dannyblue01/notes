@@ -11,4 +11,8 @@ export const TABLE_NAME = process.env.TABLE_NAME ?? '';
 
 /** Key helpers — single source of truth for the single-table key shapes. */
 export const noteKey = (noteId: string) => ({ PK: `NOTE#${noteId}`, SK: 'META' });
+export const shareKey = (noteId: string, userId: string) => ({
+  PK: `NOTE#${noteId}`,
+  SK: `SHARE#${userId}`,
+});
 export const userGsiKey = (userId: string) => `USER#${userId}`;

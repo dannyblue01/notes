@@ -15,7 +15,8 @@ considerations are in [secure-notes-app-plan.md](secure-notes-app-plan.md).
       React SPA. *CloudFront hosting pending AWS account verification — see below.*
 - [x] Phase 2 — Private notes CRUD + least-privilege IAM, verified by an
       automated security smoke test (`npm run smoke`)
-- [ ] Phase 3 — Sharing & fine-grained authorization
+- [x] Phase 3 — Sharing & fine-grained authorization (viewer/editor/owner matrix
+      enforced server-side per request) + notes UI with share dialog and role badges
 - [ ] Phase 4 — Audit logging, rate limiting, hardening
 - [ ] Phase 5 — Polish, threat model, this README
 
@@ -50,11 +51,15 @@ Stacks (all in us-east-1):
   recovery.
 - `SecureNotes-Api` — API Gateway + Lambdas. Every route sits behind the
   Cognito JWT authorizer except `/hello`, the deliberate public exception.
-  Notes endpoints are split into a read function (IAM: `GetItem`, `Query` —
-  physically cannot write) and a write function (IAM: `PutItem`, `UpdateItem`,
-  `DeleteItem`); ownership is enforced atomically inside DynamoDB condition
-  expressions, and input is validated with strict zod schemas before anything
-  touches the database.
+  Notes endpoints are split across three functions with disjoint IAM: read
+  (`GetItem/Query/BatchGetItem` — physically cannot write), write (reads only
+  to authorize, plus `Put/Update/DeleteItem`), and shares (the only one
+  allowed `cognito-idp:ListUsers`, for email → user lookup). Every request
+  passes through a single `authorize()` gate that resolves the caller's role
+  (owner / editor / viewer) from database records: no access → 404 (existence
+  hidden), insufficient role → 403. Editors deliberately cannot grant or list
+  shares — no privilege escalation path. Input is validated with strict zod
+  schemas before anything touches the database.
 - `SecureNotes-Hosting` / `SecureNotes-FrontendDeploy` — private S3 bucket
   behind CloudFront (Origin Access Control) serving the SPA plus a generated
   runtime `config.json`.
@@ -68,11 +73,12 @@ Stacks (all in us-east-1):
 
 `npm run smoke` (operator AWS credentials required) creates two throwaway
 Cognito users, then attacks the live API as each of them: unauthenticated and
-forged-token requests, cross-user IDOR attempts on reads/updates/deletes,
-existence-probing with random ids, and malformed/oversized/forged-field
-payloads — 17 checks that must all pass. Test users authenticate via a
-dedicated no-OAuth app client whose auth flow is callable only with IAM
-credentials, and are deleted afterwards.
+forged-token requests, cross-user IDOR attempts, existence-probing with
+random ids, malformed/oversized/forged-field payloads, and the full sharing
+access-control matrix — viewer/editor/owner rights, privilege-escalation
+attempts, and immediate revocation — 35 checks that must all pass. Test users
+authenticate via a dedicated no-OAuth app client whose auth flow is callable
+only with IAM credentials, and are deleted afterwards.
 
 ## Local development
 

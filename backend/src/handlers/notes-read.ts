@@ -1,42 +1,24 @@
-import { GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
-import type { APIGatewayProxyEvent, APIGatewayProxyHandler } from 'aws-lambda';
-import { ZodError } from 'zod';
-import { callerSub } from '../lib/auth';
+import { BatchGetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
+import type { APIGatewayProxyEvent } from 'aws-lambda';
+import { authorize } from '../lib/authz';
 import { ddb, noteKey, TABLE_NAME, userGsiKey } from '../lib/db';
+import { apiHandler } from '../lib/handler';
 import { jsonResponse } from '../lib/http';
 import { noteIdSchema } from '../lib/schemas';
 
 /**
- * Read-only notes endpoints. This function's IAM role can GetItem/Query the
- * notes table and nothing else — it is physically incapable of modifying data.
+ * Read-only notes endpoints. This function's IAM role can read the notes
+ * table (GetItem/Query/BatchGetItem) and nothing else — it is physically
+ * incapable of modifying data.
  */
-export const handler: APIGatewayProxyHandler = async (event) => {
-  const sub = callerSub(event);
-  if (!sub) {
-    return jsonResponse(event, 401, { message: 'Unauthorized' });
-  }
-
-  try {
-    switch (`${event.httpMethod} ${event.resource}`) {
-      case 'GET /notes':
-        return await listNotes(event, sub);
-      case 'GET /notes/{noteId}':
-        return await getNote(event, sub);
-      default:
-        return jsonResponse(event, 404, { message: 'Not found' });
-    }
-  } catch (err) {
-    if (err instanceof ZodError) {
-      return jsonResponse(event, 400, { message: 'Validation failed', issues: err.issues });
-    }
-    // Log the error server-side; the client gets no internals (no stack
-    // traces, no table names) — error messages are also an attack surface.
-    console.error(JSON.stringify({ level: 'error', route: event.resource, err: String(err) }));
-    return jsonResponse(event, 500, { message: 'Internal error' });
-  }
-};
+export const handler = apiHandler({
+  'GET /notes': listNotes,
+  'GET /notes/{noteId}': getNote,
+});
 
 async function listNotes(event: APIGatewayProxyEvent, sub: string) {
+  // One GSI query returns both kinds of item for this user: the META records
+  // of notes they own, and the SHARE records of notes shared with them.
   const result = await ddb.send(
     new QueryCommand({
       TableName: TABLE_NAME,
@@ -45,35 +27,58 @@ async function listNotes(event: APIGatewayProxyEvent, sub: string) {
       ExpressionAttributeValues: { ':user': userGsiKey(sub), ':note': 'NOTE#' },
     }),
   );
+  const items = result.Items ?? [];
 
-  const notes = (result.Items ?? []).map((item) => ({
-    noteId: item.noteId,
-    title: item.title,
-    createdAt: item.createdAt,
-    updatedAt: item.updatedAt,
-  }));
-  return jsonResponse(event, 200, { notes });
+  const own = items
+    .filter((item) => item.SK === 'META')
+    .map((item) => ({
+      noteId: item.noteId,
+      title: item.title,
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+      role: 'owner' as const,
+    }));
+
+  // Shared notes need their META fetched for title/timestamps (capped; a v1
+  // user shared on >100 notes is not a case we design for).
+  const shares = items.filter((item) => typeof item.SK === 'string' && item.SK.startsWith('SHARE#')).slice(0, 100);
+  let shared: unknown[] = [];
+  if (shares.length > 0) {
+    const batch = await ddb.send(
+      new BatchGetCommand({
+        RequestItems: { [TABLE_NAME]: { Keys: shares.map((s) => noteKey(s.noteId)) } },
+      }),
+    );
+    const metaById = new Map(
+      (batch.Responses?.[TABLE_NAME] ?? []).map((m) => [m.noteId, m]),
+    );
+    shared = shares.flatMap((share) => {
+      const meta = metaById.get(share.noteId);
+      return meta
+        ? [{
+            noteId: meta.noteId,
+            title: meta.title,
+            createdAt: meta.createdAt,
+            updatedAt: meta.updatedAt,
+            role: share.role,
+          }]
+        : []; // share record outliving its note is filtered, not an error
+    });
+  }
+
+  return jsonResponse(event, 200, { notes: [...own, ...shared] });
 }
 
 async function getNote(event: APIGatewayProxyEvent, sub: string) {
   const noteId = noteIdSchema.parse(event.pathParameters?.noteId);
-
-  const result = await ddb.send(
-    new GetCommand({ TableName: TABLE_NAME, Key: noteKey(noteId) }),
-  );
-
-  // Same 404 whether the note doesn't exist or belongs to someone else:
-  // a 403 would confirm to an attacker that the guessed id is real.
-  const note = result.Item;
-  if (!note || note.ownerId !== sub) {
-    return jsonResponse(event, 404, { message: 'Not found' });
-  }
+  const { meta, role } = await authorize(sub, noteId, 'viewer');
 
   return jsonResponse(event, 200, {
-    noteId: note.noteId,
-    title: note.title,
-    content: note.content,
-    createdAt: note.createdAt,
-    updatedAt: note.updatedAt,
+    noteId: meta.noteId,
+    title: meta.title,
+    content: meta.content,
+    createdAt: meta.createdAt,
+    updatedAt: meta.updatedAt,
+    role,
   });
 }

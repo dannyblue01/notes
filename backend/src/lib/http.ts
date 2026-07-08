@@ -31,5 +31,19 @@ export function parseJsonBody(event: APIGatewayProxyEvent): unknown {
   }
 }
 
-export class BadRequestError extends Error {}
+/** An error with a deliberate client-facing status and message. */
+export class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export class BadRequestError extends HttpError {
+  constructor(message: string) {
+    super(400, message);
+  }
+}
 

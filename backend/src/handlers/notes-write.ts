@@ -1,51 +1,22 @@
 import { randomUUID } from 'node:crypto';
-import { ConditionalCheckFailedException } from '@aws-sdk/client-dynamodb';
-import { DeleteCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
-import type { APIGatewayProxyEvent, APIGatewayProxyHandler } from 'aws-lambda';
-import { ZodError } from 'zod';
-import { callerSub } from '../lib/auth';
+import { DeleteCommand, PutCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import type { APIGatewayProxyEvent } from 'aws-lambda';
+import { authorize } from '../lib/authz';
 import { ddb, noteKey, TABLE_NAME, userGsiKey } from '../lib/db';
-import { BadRequestError, jsonResponse, parseJsonBody } from '../lib/http';
+import { apiHandler } from '../lib/handler';
+import { jsonResponse, parseJsonBody } from '../lib/http';
 import { noteCreateSchema, noteIdSchema, noteUpdateSchema } from '../lib/schemas';
 
 /**
- * Mutating notes endpoints. Ownership is enforced *inside* DynamoDB via
- * condition expressions (`ownerId = :sub`) rather than read-then-write in
- * application code — the check and the write are one atomic operation, so
- * there is no window in which they can disagree.
+ * Mutating notes endpoints. Every route authorizes against the database via
+ * authorize() before writing; the owner-only delete keeps an additional
+ * `ownerId = :sub` condition on the write itself as defense in depth.
  */
-export const handler: APIGatewayProxyHandler = async (event) => {
-  const sub = callerSub(event);
-  if (!sub) {
-    return jsonResponse(event, 401, { message: 'Unauthorized' });
-  }
-
-  try {
-    switch (`${event.httpMethod} ${event.resource}`) {
-      case 'POST /notes':
-        return await createNote(event, sub);
-      case 'PUT /notes/{noteId}':
-        return await updateNote(event, sub);
-      case 'DELETE /notes/{noteId}':
-        return await deleteNote(event, sub);
-      default:
-        return jsonResponse(event, 404, { message: 'Not found' });
-    }
-  } catch (err) {
-    if (err instanceof ZodError) {
-      return jsonResponse(event, 400, { message: 'Validation failed', issues: err.issues });
-    }
-    if (err instanceof BadRequestError) {
-      return jsonResponse(event, 400, { message: err.message });
-    }
-    if (err instanceof ConditionalCheckFailedException) {
-      // Not the owner, or no such note — indistinguishable on purpose.
-      return jsonResponse(event, 404, { message: 'Not found' });
-    }
-    console.error(JSON.stringify({ level: 'error', route: event.resource, err: String(err) }));
-    return jsonResponse(event, 500, { message: 'Internal error' });
-  }
-};
+export const handler = apiHandler({
+  'POST /notes': createNote,
+  'PUT /notes/{noteId}': updateNote,
+  'DELETE /notes/{noteId}': deleteNote,
+});
 
 async function createNote(event: APIGatewayProxyEvent, sub: string) {
   const input = noteCreateSchema.parse(parseJsonBody(event));
@@ -78,6 +49,7 @@ async function createNote(event: APIGatewayProxyEvent, sub: string) {
     content: note.content,
     createdAt: now,
     updatedAt: now,
+    role: 'owner',
   });
 }
 
@@ -85,8 +57,13 @@ async function updateNote(event: APIGatewayProxyEvent, sub: string) {
   const noteId = noteIdSchema.parse(event.pathParameters?.noteId);
   const input = noteUpdateSchema.parse(parseJsonBody(event));
 
+  // Editors may update; sharing/deleting stay owner-only. (authorize() and
+  // the write are two steps — a share revoked in between still wins within
+  // milliseconds, an accepted v1 tradeoff documented in the threat model.)
+  const { role } = await authorize(sub, noteId, 'editor');
+
   const sets = ['updatedAt = :now'];
-  const values: Record<string, unknown> = { ':now': new Date().toISOString(), ':sub': sub };
+  const values: Record<string, unknown> = { ':now': new Date().toISOString() };
   const names: Record<string, string> = {};
   if (input.title !== undefined) {
     sets.push('#title = :title');
@@ -104,7 +81,7 @@ async function updateNote(event: APIGatewayProxyEvent, sub: string) {
       TableName: TABLE_NAME,
       Key: noteKey(noteId),
       UpdateExpression: `SET ${sets.join(', ')}`,
-      ConditionExpression: 'ownerId = :sub',
+      ConditionExpression: 'attribute_exists(PK)',
       ExpressionAttributeValues: values,
       ...(Object.keys(names).length ? { ExpressionAttributeNames: names } : {}),
       ReturnValues: 'ALL_NEW',
@@ -118,11 +95,13 @@ async function updateNote(event: APIGatewayProxyEvent, sub: string) {
     content: note.content,
     createdAt: note.createdAt,
     updatedAt: note.updatedAt,
+    role,
   });
 }
 
 async function deleteNote(event: APIGatewayProxyEvent, sub: string) {
   const noteId = noteIdSchema.parse(event.pathParameters?.noteId);
+  await authorize(sub, noteId, 'owner');
 
   await ddb.send(
     new DeleteCommand({
@@ -132,6 +111,20 @@ async function deleteNote(event: APIGatewayProxyEvent, sub: string) {
       ExpressionAttributeValues: { ':sub': sub },
     }),
   );
+
+  // Clean up share records so grantees don't keep dangling list entries.
+  const shares = await ddb.send(
+    new QueryCommand({
+      TableName: TABLE_NAME,
+      KeyConditionExpression: 'PK = :pk AND begins_with(SK, :share)',
+      ExpressionAttributeValues: { ':pk': `NOTE#${noteId}`, ':share': 'SHARE#' },
+    }),
+  );
+  for (const share of shares.Items ?? []) {
+    await ddb.send(
+      new DeleteCommand({ TableName: TABLE_NAME, Key: { PK: share.PK, SK: share.SK } }),
+    );
+  }
 
   return jsonResponse(event, 204);
 }

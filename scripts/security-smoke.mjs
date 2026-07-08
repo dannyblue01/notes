@@ -156,6 +156,56 @@ async function main() {
     check('owner can delete (204)', r.status === 204, `got ${r.status}`);
     r = await api(apiUrl, 'GET', `notes/${noteId}`, { token: aliceToken });
     check('deleted note is gone (404)', r.status === 404, `got ${r.status}`);
+
+    console.log('\nSharing: the access-control matrix');
+    r = await api(apiUrl, 'POST', 'notes', { token: aliceToken, body: { title: 'Shared plan', content: 'v1' } });
+    const sharedId = r.json?.noteId;
+
+    r = await api(apiUrl, 'PUT', `notes/${sharedId}/shares`, { token: aliceToken, body: { email: bob.email, role: 'viewer' } });
+    check('owner can grant viewer access (200)', r.status === 200, `got ${r.status}`);
+    const bobUserId = r.json?.userId;
+
+    r = await api(apiUrl, 'GET', `notes/${sharedId}`, { token: bobToken });
+    check('viewer can read the shared note (200, role=viewer)', r.status === 200 && r.json.role === 'viewer');
+    r = await api(apiUrl, 'GET', 'notes', { token: bobToken });
+    check('shared note appears in viewer’s list', r.status === 200 && r.json.notes.some((n) => n.noteId === sharedId && n.role === 'viewer'));
+
+    r = await api(apiUrl, 'PUT', `notes/${sharedId}`, { token: bobToken, body: { content: 'defaced' } });
+    check('viewer cannot edit (403 — existence already known)', r.status === 403, `got ${r.status}`);
+    r = await api(apiUrl, 'DELETE', `notes/${sharedId}`, { token: bobToken });
+    check('viewer cannot delete (403)', r.status === 403, `got ${r.status}`);
+    r = await api(apiUrl, 'PUT', `notes/${sharedId}/shares`, { token: bobToken, body: { email: alice.email, role: 'editor' } });
+    check('viewer cannot grant shares (403)', r.status === 403, `got ${r.status}`);
+
+    r = await api(apiUrl, 'PUT', `notes/${sharedId}/shares`, { token: aliceToken, body: { email: bob.email, role: 'editor' } });
+    check('owner can upgrade viewer → editor (200)', r.status === 200, `got ${r.status}`);
+    r = await api(apiUrl, 'PUT', `notes/${sharedId}`, { token: bobToken, body: { content: 'edited by bob' } });
+    check('editor can edit (200)', r.status === 200, `got ${r.status}`);
+    r = await api(apiUrl, 'DELETE', `notes/${sharedId}`, { token: bobToken });
+    check('editor still cannot delete (403)', r.status === 403, `got ${r.status}`);
+    r = await api(apiUrl, 'PUT', `notes/${sharedId}/shares`, { token: bobToken, body: { email: bob.email, role: 'editor' } });
+    check('editor cannot grant shares — no privilege escalation (403)', r.status === 403, `got ${r.status}`);
+    r = await api(apiUrl, 'GET', `notes/${sharedId}/shares`, { token: bobToken });
+    check('editor cannot list who else has access (403)', r.status === 403, `got ${r.status}`);
+
+    r = await api(apiUrl, 'GET', `notes/${sharedId}/shares`, { token: aliceToken });
+    check('owner sees the share list', r.status === 200 && r.json.shares.some((s) => s.userId === bobUserId && s.role === 'editor'));
+
+    console.log('\nSharing: input hardening');
+    r = await api(apiUrl, 'PUT', `notes/${sharedId}/shares`, { token: aliceToken, body: { email: `ghost-${run}@example.com`, role: 'viewer' } });
+    check('sharing with unknown email fails (404)', r.status === 404, `got ${r.status}`);
+    r = await api(apiUrl, 'PUT', `notes/${sharedId}/shares`, { token: aliceToken, body: { email: alice.email, role: 'viewer' } });
+    check('sharing with yourself rejected (400)', r.status === 400, `got ${r.status}`);
+    r = await api(apiUrl, 'PUT', `notes/${sharedId}/shares`, { token: aliceToken, body: { email: bob.email, role: 'admin' } });
+    check('invalid role rejected (400)', r.status === 400, `got ${r.status}`);
+
+    console.log('\nRevocation');
+    r = await api(apiUrl, 'DELETE', `notes/${sharedId}/shares/${bobUserId}`, { token: aliceToken });
+    check('owner can revoke (204)', r.status === 204, `got ${r.status}`);
+    r = await api(apiUrl, 'GET', `notes/${sharedId}`, { token: bobToken });
+    check('revoked user loses access immediately (404)', r.status === 404, `got ${r.status}`);
+    r = await api(apiUrl, 'DELETE', `notes/${sharedId}`, { token: aliceToken });
+    check('cleanup: owner deletes shared note (204)', r.status === 204, `got ${r.status}`);
   } finally {
     for (const u of [alice, bob]) {
       await cognito
