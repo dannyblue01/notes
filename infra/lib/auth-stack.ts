@@ -69,6 +69,17 @@ export class AuthStack extends cdk.Stack {
       refreshTokenValidity: cdk.Duration.hours(12),
     });
 
+    // Test-only client for the automated security smoke tests: no OAuth, and
+    // its ADMIN_USER_PASSWORD_AUTH flow is callable only by IAM principals
+    // holding cognito-idp:AdminInitiateAuth — not by the public.
+    const testClient = this.userPool.addClient('IntegrationTestClient', {
+      generateSecret: false,
+      disableOAuth: true,
+      authFlows: { adminUserPassword: true },
+      preventUserExistenceErrors: true,
+    });
+    new cdk.CfnOutput(this, 'TestClientId', { value: testClient.userPoolClientId });
+
     new cdk.CfnOutput(this, 'UserPoolId', { value: this.userPool.userPoolId });
     new cdk.CfnOutput(this, 'UserPoolClientId', { value: this.userPoolClient.userPoolClientId });
     new cdk.CfnOutput(this, 'CognitoDomainUrl', { value: this.cognitoDomainUrl });

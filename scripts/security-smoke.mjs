@@ -1,0 +1,175 @@
+/**
+ * Security smoke test — exercises the deployed API as two real Cognito users
+ * and verifies the authorization boundaries hold:
+ *
+ *   - unauthenticated requests are rejected
+ *   - users can CRUD their own notes
+ *   - users CANNOT read/update/delete someone else's note (IDOR), and the
+ *     API doesn't even reveal whether the note exists
+ *   - malformed input is rejected with 400, not a 500
+ *
+ * Test users authenticate through a dedicated no-OAuth app client whose
+ * ADMIN_USER_PASSWORD_AUTH flow requires IAM credentials to call — the same
+ * credentials this script (and only an operator) already has.
+ *
+ * Usage: node scripts/security-smoke.mjs   (needs AWS credentials + deployed stacks)
+ */
+import { randomBytes, randomUUID } from 'node:crypto';
+import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
+import {
+  AdminCreateUserCommand,
+  AdminDeleteUserCommand,
+  AdminInitiateAuthCommand,
+  AdminSetUserPasswordCommand,
+  CognitoIdentityProviderClient,
+} from '@aws-sdk/client-cognito-identity-provider';
+
+const REGION = 'us-east-1';
+const cfn = new CloudFormationClient({ region: REGION });
+const cognito = new CognitoIdentityProviderClient({ region: REGION });
+
+async function stackOutputs(stackName) {
+  const res = await cfn.send(new DescribeStacksCommand({ StackName: stackName }));
+  return Object.fromEntries(
+    (res.Stacks?.[0]?.Outputs ?? []).map((o) => [o.OutputKey, o.OutputValue]),
+  );
+}
+
+const results = [];
+function check(name, ok, detail = '') {
+  results.push({ name, ok, detail });
+  console.log(`${ok ? '  ✅' : '  ❌'} ${name}${detail ? ` — ${detail}` : ''}`);
+}
+
+async function createUser(userPoolId, email, password) {
+  await cognito.send(
+    new AdminCreateUserCommand({
+      UserPoolId: userPoolId,
+      Username: email,
+      MessageAction: 'SUPPRESS',
+      UserAttributes: [
+        { Name: 'email', Value: email },
+        { Name: 'email_verified', Value: 'true' },
+      ],
+    }),
+  );
+  await cognito.send(
+    new AdminSetUserPasswordCommand({
+      UserPoolId: userPoolId,
+      Username: email,
+      Password: password,
+      Permanent: true,
+    }),
+  );
+}
+
+async function login(userPoolId, clientId, email, password) {
+  const res = await cognito.send(
+    new AdminInitiateAuthCommand({
+      UserPoolId: userPoolId,
+      ClientId: clientId,
+      AuthFlow: 'ADMIN_USER_PASSWORD_AUTH',
+      AuthParameters: { USERNAME: email, PASSWORD: password },
+    }),
+  );
+  return res.AuthenticationResult.IdToken;
+}
+
+async function api(apiUrl, method, path, { token, body } = {}) {
+  const res = await fetch(`${apiUrl}${path}`, {
+    method,
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  let json;
+  try {
+    json = await res.json();
+  } catch {
+    json = undefined;
+  }
+  return { status: res.status, json };
+}
+
+async function main() {
+  const auth = await stackOutputs('SecureNotes-Auth');
+  const apiOut = await stackOutputs('SecureNotes-Api');
+  const { UserPoolId, TestClientId } = auth;
+  const apiUrl = apiOut.ApiUrl;
+  console.log(`Target: ${apiUrl}\n`);
+
+  const run = randomBytes(4).toString('hex');
+  const alice = { email: `smoke-alice-${run}@example.com`, password: `Aa1!${randomBytes(12).toString('base64url')}` };
+  const bob = { email: `smoke-bob-${run}@example.com`, password: `Aa1!${randomBytes(12).toString('base64url')}` };
+
+  try {
+    await createUser(UserPoolId, alice.email, alice.password);
+    await createUser(UserPoolId, bob.email, bob.password);
+    const aliceToken = await login(UserPoolId, TestClientId, alice.email, alice.password);
+    const bobToken = await login(UserPoolId, TestClientId, bob.email, bob.password);
+
+    console.log('Authentication boundary');
+    let r = await api(apiUrl, 'GET', 'notes');
+    check('GET /notes without a token is rejected', r.status === 401, `got ${r.status}`);
+    r = await api(apiUrl, 'GET', 'notes', { token: 'not.a.jwt' });
+    check('GET /notes with a forged token is rejected', r.status === 401, `got ${r.status}`);
+
+    console.log('\nOwner CRUD');
+    r = await api(apiUrl, 'POST', 'notes', { token: aliceToken, body: { title: 'Alice secret plan', content: 'step 1: profit' } });
+    check('owner can create a note (201)', r.status === 201, `got ${r.status}`);
+    const noteId = r.json?.noteId;
+
+    r = await api(apiUrl, 'GET', 'notes', { token: aliceToken });
+    check('owner sees the note in their list', r.status === 200 && r.json.notes.some((n) => n.noteId === noteId));
+
+    r = await api(apiUrl, 'GET', `notes/${noteId}`, { token: aliceToken });
+    check('owner can read the note (200)', r.status === 200 && r.json.content === 'step 1: profit');
+
+    console.log('\nIDOR: Bob attacks Alice’s note');
+    r = await api(apiUrl, 'GET', `notes/${noteId}`, { token: bobToken });
+    check('other user cannot read it (404, existence hidden)', r.status === 404, `got ${r.status}`);
+    r = await api(apiUrl, 'PUT', `notes/${noteId}`, { token: bobToken, body: { title: 'pwned' } });
+    check('other user cannot update it (404)', r.status === 404, `got ${r.status}`);
+    r = await api(apiUrl, 'DELETE', `notes/${noteId}`, { token: bobToken });
+    check('other user cannot delete it (404)', r.status === 404, `got ${r.status}`);
+    r = await api(apiUrl, 'GET', 'notes', { token: bobToken });
+    check('other user’s list stays empty', r.status === 200 && r.json.notes.length === 0);
+    r = await api(apiUrl, 'GET', `notes/${randomUUID()}`, { token: bobToken });
+    check('nonexistent note looks identical to forbidden one (404)', r.status === 404, `got ${r.status}`);
+
+    console.log('\nInput validation');
+    r = await api(apiUrl, 'POST', 'notes', { token: aliceToken, body: { content: 'no title' } });
+    check('missing title rejected (400)', r.status === 400, `got ${r.status}`);
+    r = await api(apiUrl, 'POST', 'notes', { token: aliceToken, body: { title: 'x', content: 'y'.repeat(20_000) } });
+    check('oversized content rejected (400)', r.status === 400, `got ${r.status}`);
+    r = await api(apiUrl, 'POST', 'notes', { token: aliceToken, body: { title: 'x', ownerId: 'someone-else' } });
+    check('unknown/forged fields rejected (400)', r.status === 400, `got ${r.status}`);
+    r = await api(apiUrl, 'GET', 'notes/not-a-uuid', { token: aliceToken });
+    check('malformed note id rejected (400)', r.status === 400, `got ${r.status}`);
+
+    console.log('\nOwner update/delete');
+    r = await api(apiUrl, 'PUT', `notes/${noteId}`, { token: aliceToken, body: { title: 'Alice v2' } });
+    check('owner can update (200)', r.status === 200 && r.json.title === 'Alice v2');
+    r = await api(apiUrl, 'DELETE', `notes/${noteId}`, { token: aliceToken });
+    check('owner can delete (204)', r.status === 204, `got ${r.status}`);
+    r = await api(apiUrl, 'GET', `notes/${noteId}`, { token: aliceToken });
+    check('deleted note is gone (404)', r.status === 404, `got ${r.status}`);
+  } finally {
+    for (const u of [alice, bob]) {
+      await cognito
+        .send(new AdminDeleteUserCommand({ UserPoolId, Username: u.email }))
+        .catch(() => {});
+    }
+  }
+
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
+  if (failed.length > 0) process.exit(1);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

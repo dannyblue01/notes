@@ -8,7 +8,7 @@ import type { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 export function jsonResponse(
   event: APIGatewayProxyEvent,
   statusCode: number,
-  body: unknown,
+  body?: unknown,
 ): APIGatewayProxyResult {
   const allowed = (process.env.ALLOWED_ORIGINS ?? '').split(',').filter(Boolean);
   const origin = event.headers?.origin ?? event.headers?.Origin;
@@ -19,5 +19,17 @@ export function jsonResponse(
     headers['Vary'] = 'Origin';
   }
 
-  return { statusCode, headers, body: JSON.stringify(body) };
+  return { statusCode, headers, body: body === undefined ? '' : JSON.stringify(body) };
 }
+
+/** Parses the request body as JSON; malformed input is a plain 400, not a 500. */
+export function parseJsonBody(event: APIGatewayProxyEvent): unknown {
+  try {
+    return JSON.parse(event.body ?? '{}');
+  } catch {
+    throw new BadRequestError('Request body is not valid JSON');
+  }
+}
+
+export class BadRequestError extends Error {}
+

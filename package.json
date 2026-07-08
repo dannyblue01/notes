@@ -11,9 +11,12 @@
     "build:frontend": "npm --workspace @secure-notes/frontend run build",
     "synth": "npm --workspace @secure-notes/infra run synth",
     "diff": "npm --workspace @secure-notes/infra run diff",
-    "deploy": "npm run build:frontend && npm --workspace @secure-notes/infra run deploy"
+    "deploy": "npm run build:frontend && npm --workspace @secure-notes/infra run deploy",
+    "smoke": "node scripts/security-smoke.mjs"
   },
   "devDependencies": {
+    "@aws-sdk/client-cloudformation": "^3.700.0",
+    "@aws-sdk/client-cognito-identity-provider": "^3.700.0",
     "typescript": "^5.7.2"
   }
 }

@@ -2,6 +2,7 @@
 import * as cdk from 'aws-cdk-lib';
 import { ApiStack } from '../lib/api-stack';
 import { AuthStack } from '../lib/auth-stack';
+import { DataStack } from '../lib/data-stack';
 import { FoundationStack } from '../lib/foundation-stack';
 import { FrontendDeployStack } from '../lib/frontend-deploy-stack';
 import { HostingStack } from '../lib/hosting-stack';
@@ -30,9 +31,12 @@ const auth = new AuthStack(app, 'SecureNotes-Auth', {
   siteOrigin: hosting?.siteOrigin,
 });
 
+const data = new DataStack(app, 'SecureNotes-Data', { env });
+
 const api = new ApiStack(app, 'SecureNotes-Api', {
   env,
   userPool: auth.userPool,
+  notesTable: data.notesTable,
   siteOrigin: hosting?.siteOrigin,
 });
 

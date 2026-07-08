@@ -3,12 +3,14 @@ import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 import * as apigw from 'aws-cdk-lib/aws-apigateway';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { NodejsFunction, NodejsFunctionProps } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 
 export interface ApiStackProps extends cdk.StackProps {
   userPool: cognito.IUserPool;
+  notesTable: dynamodb.ITable;
   /** Deployed site origin; absent while CloudFront awaits account verification. */
   siteOrigin?: string;
 }
@@ -39,7 +41,10 @@ export class ApiStack extends cdk.Stack {
       runtime: lambda.Runtime.NODEJS_22_X,
       memorySize: 128,
       timeout: cdk.Duration.seconds(5),
-      environment: { ALLOWED_ORIGINS: allowedOrigins.join(',') },
+      environment: {
+        ALLOWED_ORIGINS: allowedOrigins.join(','),
+        TABLE_NAME: props.notesTable.tableName,
+      },
       logGroup: new logs.LogGroup(this, `${name}FnLogs`, {
         retention: logs.RetentionDays.TWO_WEEKS,
         removalPolicy: cdk.RemovalPolicy.DESTROY,
@@ -48,6 +53,19 @@ export class ApiStack extends cdk.Stack {
 
     const helloFn = new NodejsFunction(this, 'HelloFn', fnDefaults('hello'));
     const meFn = new NodejsFunction(this, 'MeFn', fnDefaults('me'));
+    const notesReadFn = new NodejsFunction(this, 'NotesReadFn', fnDefaults('notes-read'));
+    const notesWriteFn = new NodejsFunction(this, 'NotesWriteFn', fnDefaults('notes-write'));
+
+    // Least privilege, function by function. The read path cannot write; the
+    // write path cannot read (ownership checks run as DynamoDB condition
+    // expressions inside the write call itself). Neither can Scan.
+    props.notesTable.grant(notesReadFn, 'dynamodb:GetItem', 'dynamodb:Query');
+    props.notesTable.grant(
+      notesWriteFn,
+      'dynamodb:PutItem',
+      'dynamodb:UpdateItem',
+      'dynamodb:DeleteItem',
+    );
 
     const api = new apigw.RestApi(this, 'NotesApi', {
       restApiName: 'secure-notes-api',
@@ -86,6 +104,14 @@ export class ApiStack extends cdk.Stack {
 
     api.root.addResource('hello').addMethod('GET', new apigw.LambdaIntegration(helloFn));
     api.root.addResource('me').addMethod('GET', new apigw.LambdaIntegration(meFn), authorized);
+
+    const notes = api.root.addResource('notes');
+    notes.addMethod('GET', new apigw.LambdaIntegration(notesReadFn), authorized);
+    notes.addMethod('POST', new apigw.LambdaIntegration(notesWriteFn), authorized);
+    const note = notes.addResource('{noteId}');
+    note.addMethod('GET', new apigw.LambdaIntegration(notesReadFn), authorized);
+    note.addMethod('PUT', new apigw.LambdaIntegration(notesWriteFn), authorized);
+    note.addMethod('DELETE', new apigw.LambdaIntegration(notesWriteFn), authorized);
 
     this.apiUrl = api.url;
     new cdk.CfnOutput(this, 'ApiUrl', { value: api.url });

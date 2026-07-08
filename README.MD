@@ -13,7 +13,8 @@ considerations are in [secure-notes-app-plan.md](secure-notes-app-plan.md).
 - [x] Phase 0 — Foundations: CDK monorepo, CloudTrail, budget alarm, hello-world API
 - [x] Phase 1 — Authentication: Cognito hosted login (code + PKCE), protected `GET /me`,
       React SPA. *CloudFront hosting pending AWS account verification — see below.*
-- [ ] Phase 2 — Private notes CRUD + least-privilege IAM
+- [x] Phase 2 — Private notes CRUD + least-privilege IAM, verified by an
+      automated security smoke test (`npm run smoke`)
 - [ ] Phase 3 — Sharing & fine-grained authorization
 - [ ] Phase 4 — Audit logging, rate limiting, hardening
 - [ ] Phase 5 — Polish, threat model, this README
@@ -44,8 +45,16 @@ Stacks (all in us-east-1):
 - `SecureNotes-Auth` — Cognito User Pool: email sign-up, 12+ char passwords,
   TOTP MFA available (enforced in Phase 4), hosted login with Authorization
   Code + PKCE, user-enumeration protection on the client.
+- `SecureNotes-Data` — DynamoDB single-table (notes + shares + GSI for
+  per-user listing), AWS-managed KMS encryption at rest, point-in-time
+  recovery.
 - `SecureNotes-Api` — API Gateway + Lambdas. Every route sits behind the
   Cognito JWT authorizer except `/hello`, the deliberate public exception.
+  Notes endpoints are split into a read function (IAM: `GetItem`, `Query` —
+  physically cannot write) and a write function (IAM: `PutItem`, `UpdateItem`,
+  `DeleteItem`); ownership is enforced atomically inside DynamoDB condition
+  expressions, and input is validated with strict zod schemas before anything
+  touches the database.
 - `SecureNotes-Hosting` / `SecureNotes-FrontendDeploy` — private S3 bucket
   behind CloudFront (Origin Access Control) serving the SPA plus a generated
   runtime `config.json`.
@@ -54,6 +63,16 @@ Stacks (all in us-east-1):
 > verifies the account (open a support case; the deploy error includes the
 > link). Until then deploy with `-c cdn=off`, which skips the two hosting
 > stacks — everything else works from the local dev server.
+
+## Security smoke test
+
+`npm run smoke` (operator AWS credentials required) creates two throwaway
+Cognito users, then attacks the live API as each of them: unauthenticated and
+forged-token requests, cross-user IDOR attempts on reads/updates/deletes,
+existence-probing with random ids, and malformed/oversized/forged-field
+payloads — 17 checks that must all pass. Test users authenticate via a
+dedicated no-OAuth app client whose auth flow is callable only with IAM
+credentials, and are deleted afterwards.
 
 ## Local development
 
