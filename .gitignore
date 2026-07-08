@@ -1,0 +1,18 @@
+# dependencies
+node_modules/
+
+# CDK
+infra/cdk.out/
+infra/cdk.context.json
+
+# build output
+dist/
+*.tsbuildinfo
+
+# environment / local config — never commit credentials or env files
+.env
+.env.*
+
+# misc
+.DS_Store
+coverage/

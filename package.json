@@ -1,0 +1,17 @@
+{
+  "name": "secure-notes",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "infra",
+    "backend"
+  ],
+  "scripts": {
+    "synth": "npm --workspace @secure-notes/infra run synth",
+    "diff": "npm --workspace @secure-notes/infra run diff",
+    "deploy": "npm --workspace @secure-notes/infra run deploy"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  }
+}
