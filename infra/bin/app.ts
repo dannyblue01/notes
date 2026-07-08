@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import * as cdk from 'aws-cdk-lib';
-import { FoundationStack } from '../lib/foundation-stack';
 import { ApiStack } from '../lib/api-stack';
+import { AuthStack } from '../lib/auth-stack';
+import { FoundationStack } from '../lib/foundation-stack';
+import { FrontendDeployStack } from '../lib/frontend-deploy-stack';
+import { HostingStack } from '../lib/hosting-stack';
 
 const app = new cdk.App();
 
@@ -13,5 +16,36 @@ const env = {
   region: 'us-east-1',
 };
 
+// New AWS accounts cannot create CloudFront distributions until AWS Support
+// verifies the account. Until then, deploy with `-c cdn=off`: the auth and
+// API stacks still go up and the SPA runs against them from localhost.
+const cdnEnabled = app.node.tryGetContext('cdn') !== 'off';
+
 new FoundationStack(app, 'SecureNotes-Foundation', { env });
-new ApiStack(app, 'SecureNotes-Api', { env });
+
+const hosting = cdnEnabled ? new HostingStack(app, 'SecureNotes-Hosting', { env }) : undefined;
+
+const auth = new AuthStack(app, 'SecureNotes-Auth', {
+  env,
+  siteOrigin: hosting?.siteOrigin,
+});
+
+const api = new ApiStack(app, 'SecureNotes-Api', {
+  env,
+  userPool: auth.userPool,
+  siteOrigin: hosting?.siteOrigin,
+});
+
+if (hosting) {
+  new FrontendDeployStack(app, 'SecureNotes-FrontendDeploy', {
+    env,
+    siteBucket: hosting.siteBucket,
+    distribution: hosting.distribution,
+    config: {
+      authority: `https://cognito-idp.${env.region}.amazonaws.com/${auth.userPool.userPoolId}`,
+      clientId: auth.userPoolClient.userPoolClientId,
+      cognitoDomain: auth.cognitoDomainUrl,
+      apiUrl: api.apiUrl,
+    },
+  });
+}

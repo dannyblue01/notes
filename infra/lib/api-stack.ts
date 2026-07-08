@@ -2,45 +2,92 @@ import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 import * as apigw from 'aws-cdk-lib/aws-apigateway';
+import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
-import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
+import { NodejsFunction, NodejsFunctionProps } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 
+export interface ApiStackProps extends cdk.StackProps {
+  userPool: cognito.IUserPool;
+  /** Deployed site origin; absent while CloudFront awaits account verification. */
+  siteOrigin?: string;
+}
+
+const DEV_ORIGIN = 'http://localhost:5173';
+
 /**
- * Phase 0: a single hello-world Lambda behind API Gateway, proving the
- * deploy pipeline end to end. Cognito authorizer and real routes arrive in
- * Phases 1–2.
+ * REST API. Routes are unauthenticated only when explicitly declared so
+ * (/hello is the deliberate exception proving the pipeline); everything else
+ * sits behind the Cognito authorizer, which verifies the JWT signature,
+ * expiry, and issuer before any Lambda runs.
  */
 export class ApiStack extends cdk.Stack {
-  constructor(scope: Construct, id: string, props?: cdk.StackProps) {
+  /** Invoke URL of the deployed stage, with trailing slash. */
+  readonly apiUrl: string;
+
+  constructor(scope: Construct, id: string, props: ApiStackProps) {
     super(scope, id, props);
 
-    const helloLogGroup = new logs.LogGroup(this, 'HelloFnLogs', {
-      retention: logs.RetentionDays.TWO_WEEKS,
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
-    });
+    const allowedOrigins = [DEV_ORIGIN, ...(props.siteOrigin ? [props.siteOrigin] : [])];
 
     // NodejsFunction creates a dedicated IAM role per function with only the
     // basic execution policy (write its own logs). Every future function gets
     // its own role the same way — that's the least-privilege pattern.
-    const helloFn = new NodejsFunction(this, 'HelloFn', {
-      entry: path.join(__dirname, '../../backend/src/handlers/hello.ts'),
+    const fnDefaults = (name: string): NodejsFunctionProps => ({
+      entry: path.join(__dirname, `../../backend/src/handlers/${name}.ts`),
       handler: 'handler',
       runtime: lambda.Runtime.NODEJS_22_X,
       memorySize: 128,
       timeout: cdk.Duration.seconds(5),
-      logGroup: helloLogGroup,
+      environment: { ALLOWED_ORIGINS: allowedOrigins.join(',') },
+      logGroup: new logs.LogGroup(this, `${name}FnLogs`, {
+        retention: logs.RetentionDays.TWO_WEEKS,
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      }),
     });
+
+    const helloFn = new NodejsFunction(this, 'HelloFn', fnDefaults('hello'));
+    const meFn = new NodejsFunction(this, 'MeFn', fnDefaults('me'));
 
     const api = new apigw.RestApi(this, 'NotesApi', {
       restApiName: 'secure-notes-api',
       deployOptions: {
         stageName: 'v1',
       },
+      defaultCorsPreflightOptions: {
+        allowOrigins: allowedOrigins,
+        allowMethods: apigw.Cors.ALL_METHODS,
+        allowHeaders: apigw.Cors.DEFAULT_HEADERS, // includes Authorization
+        maxAge: cdk.Duration.hours(1),
+      },
     });
 
-    api.root.addResource('hello').addMethod('GET', new apigw.LambdaIntegration(helloFn));
+    // Authorizer-rejected requests never reach a Lambda, so API Gateway's own
+    // error responses need CORS headers too — otherwise every 401 in the
+    // browser masquerades as a CORS failure.
+    new apigw.GatewayResponse(this, 'Default4xxCors', {
+      restApi: api,
+      type: apigw.ResponseType.DEFAULT_4XX,
+      responseHeaders: { 'Access-Control-Allow-Origin': "'*'" },
+    });
+    new apigw.GatewayResponse(this, 'Default5xxCors', {
+      restApi: api,
+      type: apigw.ResponseType.DEFAULT_5XX,
+      responseHeaders: { 'Access-Control-Allow-Origin': "'*'" },
+    });
 
+    const authorizer = new apigw.CognitoUserPoolsAuthorizer(this, 'CognitoAuthorizer', {
+      cognitoUserPools: [props.userPool],
+    });
+    const authorized: apigw.MethodOptions = {
+      authorizer,
+      authorizationType: apigw.AuthorizationType.COGNITO,
+    };
+
+    api.root.addResource('hello').addMethod('GET', new apigw.LambdaIntegration(helloFn));
+    api.root.addResource('me').addMethod('GET', new apigw.LambdaIntegration(meFn), authorized);
+
+    this.apiUrl = api.url;
     new cdk.CfnOutput(this, 'ApiUrl', { value: api.url });
   }
 }

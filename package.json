@@ -4,12 +4,14 @@
   "private": true,
   "workspaces": [
     "infra",
-    "backend"
+    "backend",
+    "frontend"
   ],
   "scripts": {
+    "build:frontend": "npm --workspace @secure-notes/frontend run build",
     "synth": "npm --workspace @secure-notes/infra run synth",
     "diff": "npm --workspace @secure-notes/infra run diff",
-    "deploy": "npm --workspace @secure-notes/infra run deploy"
+    "deploy": "npm run build:frontend && npm --workspace @secure-notes/infra run deploy"
   },
   "devDependencies": {
     "typescript": "^5.7.2"

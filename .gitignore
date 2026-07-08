@@ -12,6 +12,7 @@ dist/
 # environment / local config — never commit credentials or env files
 .env
 .env.*
+frontend/public/config.json
 
 # misc
 .DS_Store
