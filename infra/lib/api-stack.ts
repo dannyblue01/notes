@@ -8,10 +8,12 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { NodejsFunction, NodejsFunctionProps } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import * as ssm from 'aws-cdk-lib/aws-ssm';
 
 export interface ApiStackProps extends cdk.StackProps {
   userPool: cognito.IUserPool;
   notesTable: dynamodb.ITable;
+  auditTable: dynamodb.ITable;
   /** Deployed site origin; absent while CloudFront awaits account verification. */
   siteOrigin?: string;
 }
@@ -45,6 +47,7 @@ export class ApiStack extends cdk.Stack {
       environment: {
         ALLOWED_ORIGINS: allowedOrigins.join(','),
         TABLE_NAME: props.notesTable.tableName,
+        AUDIT_TABLE_NAME: props.auditTable.tableName,
       },
       logGroup: new logs.LogGroup(this, `${name}FnLogs`, {
         retention: logs.RetentionDays.TWO_WEEKS,
@@ -56,11 +59,13 @@ export class ApiStack extends cdk.Stack {
     const meFn = new NodejsFunction(this, 'MeFn', fnDefaults('me'));
     const notesReadFn = new NodejsFunction(this, 'NotesReadFn', fnDefaults('notes-read'));
     const notesWriteFn = new NodejsFunction(this, 'NotesWriteFn', fnDefaults('notes-write'));
+    const auditFn = new NodejsFunction(this, 'AuditFn', fnDefaults('audit'));
     const sharesFn = new NodejsFunction(this, 'SharesFn', {
       ...fnDefaults('shares'),
       environment: {
         ALLOWED_ORIGINS: allowedOrigins.join(','),
         TABLE_NAME: props.notesTable.tableName,
+        AUDIT_TABLE_NAME: props.auditTable.tableName,
         USER_POOL_ID: props.userPool.userPoolId,
       },
     });
@@ -91,10 +96,27 @@ export class ApiStack extends cdk.Stack {
       }),
     );
 
+    // Audit table: append-only by IAM construction. The three handler roles
+    // can PutItem and nothing else (no Update/Delete — history can't be
+    // rewritten, no Query — grantees can't be snooped); the audit reader can
+    // Query and nothing else, plus GetItem on the notes table to resolve
+    // ownership for its owner-only check.
+    props.auditTable.grant(notesReadFn, 'dynamodb:PutItem');
+    props.auditTable.grant(notesWriteFn, 'dynamodb:PutItem');
+    props.auditTable.grant(sharesFn, 'dynamodb:PutItem');
+    props.auditTable.grant(auditFn, 'dynamodb:Query');
+    props.notesTable.grant(auditFn, 'dynamodb:GetItem');
+
     const api = new apigw.RestApi(this, 'NotesApi', {
       restApiName: 'secure-notes-api',
       deployOptions: {
         stageName: 'v1',
+        // Stage-wide throttling: one layer of the brute-force/abuse story
+        // (Cognito lockout guards credentials; this caps API hammering).
+        // Generous for humans, cheap insurance against scripts and bill
+        // surprises on a pay-per-request backend.
+        throttlingRateLimit: 10,
+        throttlingBurstLimit: 20,
       },
       defaultCorsPreflightOptions: {
         allowOrigins: allowedOrigins,
@@ -144,7 +166,13 @@ export class ApiStack extends cdk.Stack {
       .addResource('{userId}')
       .addMethod('DELETE', new apigw.LambdaIntegration(sharesFn), authorized);
 
+    note.addResource('audit').addMethod('GET', new apigw.LambdaIntegration(auditFn), authorized);
+
     this.apiUrl = api.url;
+    new ssm.StringParameter(this, 'ApiUrlParam', {
+      parameterName: '/secure-notes/api-url',
+      stringValue: api.url,
+    });
     new cdk.CfnOutput(this, 'ApiUrl', { value: api.url });
   }
 }

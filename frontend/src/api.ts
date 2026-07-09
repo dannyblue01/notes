@@ -19,6 +19,16 @@ export interface Share {
   createdAt?: string;
 }
 
+export interface AuditEvent {
+  at: string;
+  action: 'created' | 'viewed' | 'updated' | 'shared' | 'unshared' | 'deleted';
+  actorId: string;
+  actorEmail?: string;
+  targetUserId?: string;
+  targetEmail?: string;
+  targetRole?: string;
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -67,4 +77,6 @@ export class ApiClient {
     this.request<Share>('PUT', `notes/${id}/shares`, { email, role });
   deleteShare = (id: string, userId: string) =>
     this.request<void>('DELETE', `notes/${id}/shares/${userId}`);
+
+  getAudit = (id: string) => this.request<{ events: AuditEvent[] }>('GET', `notes/${id}/audit`);
 }

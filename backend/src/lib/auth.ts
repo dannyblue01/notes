@@ -8,3 +8,11 @@ import type { APIGatewayProxyEvent } from 'aws-lambda';
 export function callerSub(event: APIGatewayProxyEvent): string | undefined {
   return event.requestContext.authorizer?.claims?.sub;
 }
+
+/**
+ * The caller's verified email (ID-token claim). Display/audit only — never
+ * an authorization input; authorization is always against the sub.
+ */
+export function callerEmail(event: APIGatewayProxyEvent): string | undefined {
+  return event.requestContext.authorizer?.claims?.email;
+}

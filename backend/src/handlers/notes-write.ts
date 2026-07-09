@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { DeleteCommand, PutCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import type { APIGatewayProxyEvent } from 'aws-lambda';
+import { writeAudit } from '../lib/audit';
+import { callerEmail } from '../lib/auth';
 import { authorize } from '../lib/authz';
 import { ddb, noteKey, TABLE_NAME, userGsiKey } from '../lib/db';
 import { apiHandler } from '../lib/handler';
@@ -11,6 +13,7 @@ import { noteCreateSchema, noteIdSchema, noteUpdateSchema } from '../lib/schemas
  * Mutating notes endpoints. Every route authorizes against the database via
  * authorize() before writing; the owner-only delete keeps an additional
  * `ownerId = :sub` condition on the write itself as defense in depth.
+ * Every successful mutation appends an audit event.
  */
 export const handler = apiHandler({
   'POST /notes': createNote,
@@ -42,6 +45,8 @@ async function createNote(event: APIGatewayProxyEvent, sub: string) {
       ConditionExpression: 'attribute_not_exists(PK)',
     }),
   );
+
+  await writeAudit({ noteId, action: 'created', actorId: sub, actorEmail: callerEmail(event) });
 
   return jsonResponse(event, 201, {
     noteId,
@@ -88,6 +93,8 @@ async function updateNote(event: APIGatewayProxyEvent, sub: string) {
     }),
   );
 
+  await writeAudit({ noteId, action: 'updated', actorId: sub, actorEmail: callerEmail(event) });
+
   const note = result.Attributes ?? {};
   return jsonResponse(event, 200, {
     noteId: note.noteId,
@@ -125,6 +132,11 @@ async function deleteNote(event: APIGatewayProxyEvent, sub: string) {
       new DeleteCommand({ TableName: TABLE_NAME, Key: { PK: share.PK, SK: share.SK } }),
     );
   }
+
+  // The trail outlives the note (audit rows are never deleted), so "who
+  // deleted it" stays answerable — but only via the table, since the
+  // owner-only API check can no longer resolve an owner. Documented v1 gap.
+  await writeAudit({ noteId, action: 'deleted', actorId: sub, actorEmail: callerEmail(event) });
 
   return jsonResponse(event, 204);
 }

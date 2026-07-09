@@ -37,6 +37,7 @@ const api = new ApiStack(app, 'SecureNotes-Api', {
   env,
   userPool: auth.userPool,
   notesTable: data.notesTable,
+  auditTable: data.auditTable,
   siteOrigin: hosting?.siteOrigin,
 });
 
