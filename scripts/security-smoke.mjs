@@ -3,37 +3,36 @@
  * and verifies the authorization boundaries hold:
  *
  *   - unauthenticated requests are rejected
+ *   - sign-in requires TOTP MFA (the script enrolls and computes real codes)
  *   - users can CRUD their own notes
  *   - users CANNOT read/update/delete someone else's note (IDOR), and the
  *     API doesn't even reveal whether the note exists
  *   - malformed input is rejected with 400, not a 500
+ *   - the owner-only audit trail records who did what
  *
  * Test users authenticate through a dedicated no-OAuth app client whose
  * ADMIN_USER_PASSWORD_AUTH flow requires IAM credentials to call — the same
- * credentials this script (and only an operator) already has.
+ * credentials this script (and only an operator) already has. Deployment
+ * config comes from SSM Parameter Store (/secure-notes/*).
  *
  * Usage: node scripts/security-smoke.mjs   (needs AWS credentials + deployed stacks)
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
 import {
   AdminCreateUserCommand,
   AdminDeleteUserCommand,
   AdminInitiateAuthCommand,
+  AdminRespondToAuthChallengeCommand,
   AdminSetUserPasswordCommand,
+  AssociateSoftwareTokenCommand,
   CognitoIdentityProviderClient,
+  VerifySoftwareTokenCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
+import { loadConfig } from './lib/params.mjs';
+import { totp } from './lib/totp.mjs';
 
 const REGION = 'us-east-1';
-const cfn = new CloudFormationClient({ region: REGION });
 const cognito = new CognitoIdentityProviderClient({ region: REGION });
-
-async function stackOutputs(stackName) {
-  const res = await cfn.send(new DescribeStacksCommand({ StackName: stackName }));
-  return Object.fromEntries(
-    (res.Stacks?.[0]?.Outputs ?? []).map((o) => [o.OutputKey, o.OutputValue]),
-  );
-}
 
 const results = [];
 function check(name, ok, detail = '') {
@@ -63,6 +62,13 @@ async function createUser(userPoolId, email, password) {
   );
 }
 
+/**
+ * Signs in, completing MFA enrollment on the way: the pool requires TOTP, so
+ * a fresh user's first sign-in returns an MFA_SETUP challenge. We do exactly
+ * what an authenticator app does — take the secret, compute the RFC 6238
+ * code, verify it — then finish the challenge for the tokens.
+ */
+let mfaSetupChallenges = 0;
 async function login(userPoolId, clientId, email, password) {
   const res = await cognito.send(
     new AdminInitiateAuthCommand({
@@ -72,7 +78,34 @@ async function login(userPoolId, clientId, email, password) {
       AuthParameters: { USERNAME: email, PASSWORD: password },
     }),
   );
-  return res.AuthenticationResult.IdToken;
+  if (!res.ChallengeName) {
+    return res.AuthenticationResult.IdToken;
+  }
+  if (res.ChallengeName !== 'MFA_SETUP') {
+    throw new Error(`Unexpected auth challenge: ${res.ChallengeName}`);
+  }
+  mfaSetupChallenges += 1;
+
+  const assoc = await cognito.send(new AssociateSoftwareTokenCommand({ Session: res.Session }));
+  const verify = await cognito.send(
+    new VerifySoftwareTokenCommand({
+      Session: assoc.Session,
+      UserCode: totp(assoc.SecretCode),
+    }),
+  );
+  if (verify.Status !== 'SUCCEEDED') {
+    throw new Error(`TOTP verification failed: ${verify.Status}`);
+  }
+  const final = await cognito.send(
+    new AdminRespondToAuthChallengeCommand({
+      UserPoolId: userPoolId,
+      ClientId: clientId,
+      ChallengeName: 'MFA_SETUP',
+      Session: verify.Session,
+      ChallengeResponses: { USERNAME: email },
+    }),
+  );
+  return final.AuthenticationResult.IdToken;
 }
 
 async function api(apiUrl, method, path, { token, body } = {}) {
@@ -94,11 +127,11 @@ async function api(apiUrl, method, path, { token, body } = {}) {
 }
 
 async function main() {
-  const auth = await stackOutputs('SecureNotes-Auth');
-  const apiOut = await stackOutputs('SecureNotes-Api');
-  const { UserPoolId, TestClientId } = auth;
-  const apiUrl = apiOut.ApiUrl;
-  console.log(`Target: ${apiUrl}\n`);
+  const config = await loadConfig(REGION);
+  const UserPoolId = config['user-pool-id'];
+  const TestClientId = config['test-client-id'];
+  const apiUrl = config['api-url'];
+  console.log(`Target: ${apiUrl} (config from SSM /secure-notes/*)\n`);
 
   const run = randomBytes(4).toString('hex');
   const alice = { email: `smoke-alice-${run}@example.com`, password: `Aa1!${randomBytes(12).toString('base64url')}` };
@@ -110,7 +143,14 @@ async function main() {
     const aliceToken = await login(UserPoolId, TestClientId, alice.email, alice.password);
     const bobToken = await login(UserPoolId, TestClientId, bob.email, bob.password);
 
-    console.log('Authentication boundary');
+    console.log('MFA enforcement');
+    check(
+      'fresh sign-ins were forced through TOTP enrollment (MFA_SETUP)',
+      mfaSetupChallenges === 2,
+      `${mfaSetupChallenges}/2 challenges`,
+    );
+
+    console.log('\nAuthentication boundary');
     let r = await api(apiUrl, 'GET', 'notes');
     check('GET /notes without a token is rejected', r.status === 401, `got ${r.status}`);
     r = await api(apiUrl, 'GET', 'notes', { token: 'not.a.jwt' });
@@ -187,6 +227,8 @@ async function main() {
     check('editor cannot grant shares — no privilege escalation (403)', r.status === 403, `got ${r.status}`);
     r = await api(apiUrl, 'GET', `notes/${sharedId}/shares`, { token: bobToken });
     check('editor cannot list who else has access (403)', r.status === 403, `got ${r.status}`);
+    r = await api(apiUrl, 'GET', `notes/${sharedId}/audit`, { token: bobToken });
+    check('editor cannot read the audit trail — owner-only (403)', r.status === 403, `got ${r.status}`);
 
     r = await api(apiUrl, 'GET', `notes/${sharedId}/shares`, { token: aliceToken });
     check('owner sees the share list', r.status === 200 && r.json.shares.some((s) => s.userId === bobUserId && s.role === 'editor'));
@@ -204,6 +246,28 @@ async function main() {
     check('owner can revoke (204)', r.status === 204, `got ${r.status}`);
     r = await api(apiUrl, 'GET', `notes/${sharedId}`, { token: bobToken });
     check('revoked user loses access immediately (404)', r.status === 404, `got ${r.status}`);
+
+    console.log('\nAudit trail (owner-only, append-only)');
+    r = await api(apiUrl, 'GET', `notes/${sharedId}/audit`, { token: aliceToken });
+    check('owner can read the audit trail (200)', r.status === 200, `got ${r.status}`);
+    const events = r.json?.events ?? [];
+    const actions = new Set(events.map((e) => e.action));
+    check(
+      'trail records created / shared / viewed / unshared',
+      ['created', 'shared', 'viewed', 'unshared'].every((a) => actions.has(a)),
+      `saw: ${[...actions].join(', ')}`,
+    );
+    check(
+      "the grantee's view is attributed to the grantee",
+      events.some((e) => e.action === 'viewed' && e.actorEmail === bob.email),
+    );
+    check(
+      'share events record who was granted what',
+      events.some((e) => e.action === 'shared' && e.targetEmail === bob.email && e.targetRole === 'viewer'),
+    );
+    r = await api(apiUrl, 'GET', `notes/${sharedId}/audit`, { token: bobToken });
+    check('revoked user cannot read the trail (404)', r.status === 404, `got ${r.status}`);
+
     r = await api(apiUrl, 'DELETE', `notes/${sharedId}`, { token: aliceToken });
     check('cleanup: owner deletes shared note (204)', r.status === 204, `got ${r.status}`);
   } finally {

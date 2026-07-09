@@ -1,5 +1,7 @@
 import { BatchGetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import type { APIGatewayProxyEvent } from 'aws-lambda';
+import { writeAudit } from '../lib/audit';
+import { callerEmail } from '../lib/auth';
 import { authorize } from '../lib/authz';
 import { ddb, noteKey, TABLE_NAME, userGsiKey } from '../lib/db';
 import { apiHandler } from '../lib/handler';
@@ -8,8 +10,9 @@ import { noteIdSchema } from '../lib/schemas';
 
 /**
  * Read-only notes endpoints. This function's IAM role can read the notes
- * table (GetItem/Query/BatchGetItem) and nothing else — it is physically
- * incapable of modifying data.
+ * table (GetItem/Query/BatchGetItem) — it is physically incapable of
+ * modifying note data. Its only write permission anywhere is PutItem on the
+ * audit table, so reads leave a trail: `viewed` is itself a security event.
  */
 export const handler = apiHandler({
   'GET /notes': listNotes,
@@ -72,6 +75,8 @@ async function listNotes(event: APIGatewayProxyEvent, sub: string) {
 async function getNote(event: APIGatewayProxyEvent, sub: string) {
   const noteId = noteIdSchema.parse(event.pathParameters?.noteId);
   const { meta, role } = await authorize(sub, noteId, 'viewer');
+
+  await writeAudit({ noteId, action: 'viewed', actorId: sub, actorEmail: callerEmail(event) });
 
   return jsonResponse(event, 200, {
     noteId: meta.noteId,

@@ -4,6 +4,8 @@ import {
 } from '@aws-sdk/client-cognito-identity-provider';
 import { DeleteCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import type { APIGatewayProxyEvent } from 'aws-lambda';
+import { writeAudit } from '../lib/audit';
+import { callerEmail } from '../lib/auth';
 import { authorize } from '../lib/authz';
 import { ddb, shareKey, TABLE_NAME, userGsiKey } from '../lib/db';
 import { apiHandler } from '../lib/handler';
@@ -90,6 +92,16 @@ async function putShare(event: APIGatewayProxyEvent, sub: string) {
     }),
   );
 
+  await writeAudit({
+    noteId,
+    action: 'shared',
+    actorId: sub,
+    actorEmail: callerEmail(event),
+    targetUserId: granteeId,
+    targetEmail: input.email,
+    targetRole: input.role,
+  });
+
   return jsonResponse(event, 200, { userId: granteeId, email: input.email, role: input.role });
 }
 
@@ -99,13 +111,24 @@ async function deleteShare(event: APIGatewayProxyEvent, sub: string) {
   await authorize(sub, noteId, 'owner');
 
   // Condition → 404 for a grant that doesn't exist (via the shared handler).
-  await ddb.send(
+  const deleted = await ddb.send(
     new DeleteCommand({
       TableName: TABLE_NAME,
       Key: shareKey(noteId, userId),
       ConditionExpression: 'attribute_exists(PK)',
+      ReturnValues: 'ALL_OLD',
     }),
   );
+
+  await writeAudit({
+    noteId,
+    action: 'unshared',
+    actorId: sub,
+    actorEmail: callerEmail(event),
+    targetUserId: userId,
+    targetEmail: deleted.Attributes?.email as string | undefined,
+    targetRole: deleted.Attributes?.role as string | undefined,
+  });
 
   return jsonResponse(event, 204);
 }

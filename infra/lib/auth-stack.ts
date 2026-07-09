@@ -1,6 +1,7 @@
 import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
+import * as ssm from 'aws-cdk-lib/aws-ssm';
 
 export interface AuthStackProps extends cdk.StackProps {
   /**
@@ -39,8 +40,11 @@ export class AuthStack extends cdk.Stack {
         requireDigits: true,
         requireSymbols: false, // length beats symbol rules; 12+ mixed-case+digit
       },
-      // TOTP available from day one; enforcement/enrollment UX is Phase 4.
-      mfa: cognito.Mfa.OPTIONAL,
+      // Phase 4: MFA is required, and the hosted UI owns the enrollment flow
+      // (QR code at first sign-in) — no hand-rolled TOTP UX in the SPA, per
+      // the plan's time-sink warning. Existing users are prompted to enroll
+      // at their next sign-in.
+      mfa: cognito.Mfa.REQUIRED,
       mfaSecondFactor: { otp: true, sms: false }, // no SMS: SIM-swap risk + cost
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
       // Learning project: allow clean teardown. Production would RETAIN.
@@ -79,6 +83,25 @@ export class AuthStack extends cdk.Stack {
       preventUserExistenceErrors: true,
     });
     new cdk.CfnOutput(this, 'TestClientId', { value: testClient.userPoolClientId });
+
+    // Operator config in Parameter Store — public identifiers, not secrets;
+    // scripts read /secure-notes/* instead of scraping stack outputs.
+    new ssm.StringParameter(this, 'UserPoolIdParam', {
+      parameterName: '/secure-notes/user-pool-id',
+      stringValue: this.userPool.userPoolId,
+    });
+    new ssm.StringParameter(this, 'SpaClientIdParam', {
+      parameterName: '/secure-notes/spa-client-id',
+      stringValue: this.userPoolClient.userPoolClientId,
+    });
+    new ssm.StringParameter(this, 'TestClientIdParam', {
+      parameterName: '/secure-notes/test-client-id',
+      stringValue: testClient.userPoolClientId,
+    });
+    new ssm.StringParameter(this, 'CognitoDomainParam', {
+      parameterName: '/secure-notes/cognito-domain-url',
+      stringValue: this.cognitoDomainUrl,
+    });
 
     new cdk.CfnOutput(this, 'UserPoolId', { value: this.userPool.userPoolId });
     new cdk.CfnOutput(this, 'UserPoolClientId', { value: this.userPoolClient.userPoolClientId });

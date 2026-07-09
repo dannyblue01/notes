@@ -1,0 +1,38 @@
+# Dependabot keeps dependencies patched — supply-chain hygiene as code.
+# One npm ecosystem entry per workspace (root tooling + each package), plus
+# the GitHub Actions we may add later. Security updates are ungrouped so they
+# surface immediately; routine version bumps are grouped weekly to limit PR
+# noise.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      dev-dependencies:
+        patterns: ['*']
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /infra
+    schedule:
+      interval: weekly
+    groups:
+      aws-cdk:
+        patterns: ['aws-cdk*', 'constructs']
+
+  - package-ecosystem: npm
+    directory: /backend
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

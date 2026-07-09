@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAuth } from 'react-oidc-context';
-import { ApiClient, Note, NoteSummary, Share } from './api';
+import { ApiClient, AuditEvent, Note, NoteSummary, Share } from './api';
 import type { AppConfig } from './config';
 
 export function NotesPage({ config }: { config: AppConfig }) {
@@ -104,6 +104,7 @@ function NoteEditor({
   const [content, setContent] = useState(note.content);
   const [status, setStatus] = useState('');
   const [showShares, setShowShares] = useState(false);
+  const [showActivity, setShowActivity] = useState(false);
 
   const readOnly = note.role === 'viewer';
   const isOwner = note.role === 'owner';
@@ -151,6 +152,7 @@ function NoteEditor({
       <div className="actions">
         {!readOnly && <button onClick={() => void save()}>Save</button>}
         {isOwner && <button onClick={() => setShowShares((s) => !s)}>Sharing</button>}
+        {isOwner && <button onClick={() => setShowActivity((s) => !s)}>Activity</button>}
         {isOwner && (
           <button className="danger" onClick={() => void remove()}>
             Delete
@@ -159,6 +161,52 @@ function NoteEditor({
         <span className="status">{status}</span>
       </div>
       {isOwner && showShares && <SharePanel api={api} noteId={note.noteId} />}
+      {isOwner && showActivity && <ActivityPanel api={api} noteId={note.noteId} />}
+    </div>
+  );
+}
+
+/**
+ * Owner-only audit trail: who did what to this note, newest first. The UI
+ * only asks — the backend enforces owner-only access; a viewer's or editor's
+ * token gets a 403/404 here regardless of what the client renders.
+ */
+function ActivityPanel({ api, noteId }: { api: ApiClient; noteId: string }) {
+  const [events, setEvents] = useState<AuditEvent[]>([]);
+  const [message, setMessage] = useState('');
+
+  useEffect(() => {
+    let live = true;
+    api
+      .getAudit(noteId)
+      .then((r) => live && setEvents(r.events))
+      .catch((err) => live && setMessage(String(err)));
+    return () => {
+      live = false;
+    };
+  }, [api, noteId]);
+
+  const describe = (e: AuditEvent) => {
+    const who = e.actorEmail ?? e.actorId;
+    if (e.action === 'shared') return `${who} shared with ${e.targetEmail} as ${e.targetRole}`;
+    if (e.action === 'unshared') return `${who} revoked ${e.targetEmail ?? e.targetUserId}`;
+    return `${who} ${e.action} this note`;
+  };
+
+  return (
+    <div className="activity-panel">
+      <h3>Activity</h3>
+      <ul>
+        {events.map((e) => (
+          <li key={`${e.at}-${e.action}-${e.actorId}`}>
+            <span className={`badge badge-audit-${e.action}`}>{e.action}</span>
+            <span className="audit-desc">{describe(e)}</span>
+            <span className="audit-time">{new Date(e.at).toLocaleString()}</span>
+          </li>
+        ))}
+        {events.length === 0 && !message && <li className="empty">No activity yet.</li>}
+      </ul>
+      {message && <p className="error">{message}</p>}
     </div>
   );
 }
