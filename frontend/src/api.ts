@@ -38,6 +38,29 @@ export class ApiError extends Error {
   }
 }
 
+/** Maps an API failure to a message a user can act on, instead of a raw exception. */
+export function friendlyMessage(err: unknown): string {
+  if (err instanceof ApiError) {
+    switch (err.status) {
+      case 400:
+        return "That input wasn't valid. Please check and try again.";
+      case 403:
+        return "You don't have permission to do that.";
+      case 404:
+        return "This note no longer exists, or isn't shared with you.";
+      case 409:
+        return 'This note changed since you opened it. Reload to see the latest.';
+      case 429:
+        return "You're going too fast. Wait a moment and try again.";
+      default:
+        return err.status >= 500
+          ? 'Something went wrong on our end. Try again shortly.'
+          : err.message;
+    }
+  }
+  return 'Network error. Check your connection and try again.';
+}
+
 /** Thin fetch wrapper: attaches the current JWT, surfaces API errors typed. */
 export class ApiClient {
   constructor(
@@ -68,7 +91,7 @@ export class ApiClient {
   getNote = (id: string) => this.request<Note>('GET', `notes/${id}`);
   createNote = (title: string, content: string) =>
     this.request<Note>('POST', 'notes', { title, content });
-  updateNote = (id: string, patch: { title?: string; content?: string }) =>
+  updateNote = (id: string, patch: { title?: string; content?: string; updatedAt?: string }) =>
     this.request<Note>('PUT', `notes/${id}`, patch);
   deleteNote = (id: string) => this.request<void>('DELETE', `notes/${id}`);
 

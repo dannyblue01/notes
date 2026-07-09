@@ -55,6 +55,11 @@ button:hover {
   background: var(--subtle);
 }
 
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 button.primary {
   border-color: currentColor;
   font-weight: 600;
@@ -281,4 +286,25 @@ textarea {
 
 .error {
   color: #c0392b;
+}
+
+.success {
+  color: #1e7e34;
+}
+
+.status.error {
+  color: #c0392b;
+  opacity: 1;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }

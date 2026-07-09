@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { ConditionalCheckFailedException } from '@aws-sdk/client-dynamodb';
 import { DeleteCommand, PutCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import type { APIGatewayProxyEvent } from 'aws-lambda';
 import { writeAudit } from '../lib/audit';
@@ -6,7 +7,7 @@ import { callerEmail } from '../lib/auth';
 import { authorize } from '../lib/authz';
 import { ddb, noteKey, TABLE_NAME, userGsiKey } from '../lib/db';
 import { apiHandler } from '../lib/handler';
-import { jsonResponse, parseJsonBody } from '../lib/http';
+import { HttpError, jsonResponse, parseJsonBody } from '../lib/http';
 import { noteCreateSchema, noteIdSchema, noteUpdateSchema } from '../lib/schemas';
 
 /**
@@ -81,17 +82,34 @@ async function updateNote(event: APIGatewayProxyEvent, sub: string) {
     values[':content'] = input.content;
   }
 
-  const result = await ddb.send(
-    new UpdateCommand({
-      TableName: TABLE_NAME,
-      Key: noteKey(noteId),
-      UpdateExpression: `SET ${sets.join(', ')}`,
-      ConditionExpression: 'attribute_exists(PK)',
-      ExpressionAttributeValues: values,
-      ...(Object.keys(names).length ? { ExpressionAttributeNames: names } : {}),
-      ReturnValues: 'ALL_NEW',
-    }),
-  );
+  // Optimistic concurrency: if the client sends the updatedAt it last saw,
+  // the write only succeeds if nobody else has touched the note since —
+  // otherwise it's a 409, not a silent overwrite.
+  let conditionExpression = 'attribute_exists(PK)';
+  if (input.updatedAt !== undefined) {
+    conditionExpression += ' AND updatedAt = :expectedUpdatedAt';
+    values[':expectedUpdatedAt'] = input.updatedAt;
+  }
+
+  let result;
+  try {
+    result = await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE_NAME,
+        Key: noteKey(noteId),
+        UpdateExpression: `SET ${sets.join(', ')}`,
+        ConditionExpression: conditionExpression,
+        ExpressionAttributeValues: values,
+        ...(Object.keys(names).length ? { ExpressionAttributeNames: names } : {}),
+        ReturnValues: 'ALL_NEW',
+      }),
+    );
+  } catch (err) {
+    if (err instanceof ConditionalCheckFailedException && input.updatedAt !== undefined) {
+      throw new HttpError(409, 'Note changed since it was loaded');
+    }
+    throw err;
+  }
 
   await writeAudit({ noteId, action: 'updated', actorId: sub, actorEmail: callerEmail(event) });
 

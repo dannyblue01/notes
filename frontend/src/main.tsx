@@ -28,7 +28,19 @@ async function bootstrap() {
       </StrictMode>,
     );
   } catch (err) {
-    root.render(<pre className="error">{String(err)}</pre>);
+    root.render(
+      <main className="center">
+        <h1>Couldn't start the app</h1>
+        <p>
+          Configuration failed to load. If you're running locally, make sure{' '}
+          <code>frontend/public/config.json</code> exists (see README).
+        </p>
+        <details>
+          <summary>Details</summary>
+          <pre className="error">{String(err)}</pre>
+        </details>
+      </main>,
+    );
   }
 }
 

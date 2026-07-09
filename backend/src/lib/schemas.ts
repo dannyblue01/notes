@@ -18,6 +18,8 @@ export const noteUpdateSchema = z
   .object({
     title: z.string().trim().min(1).max(200).optional(),
     content: z.string().max(10_000).optional(),
+    /** Optimistic-concurrency token: the note's updatedAt as last seen by the client. */
+    updatedAt: z.string().datetime().optional(),
   })
   .strict()
   .refine((d) => d.title !== undefined || d.content !== undefined, {

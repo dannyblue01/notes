@@ -9,7 +9,14 @@ export function App({ config }: { config: AppConfig }) {
     return <main className="center">Loading session…</main>;
   }
   if (auth.error) {
-    return <main className="center error">Auth error: {auth.error.message}</main>;
+    return (
+      <main className="center">
+        <p className="error">Couldn't sign you in. Please try again.</p>
+        <button className="primary" onClick={() => void auth.signinRedirect()}>
+          Sign in
+        </button>
+      </main>
+    );
   }
 
   if (!auth.isAuthenticated) {
