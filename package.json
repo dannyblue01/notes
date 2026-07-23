@@ -16,8 +16,8 @@
     "brute-force-demo": "node scripts/brute-force-demo.mjs"
   },
   "devDependencies": {
-    "@aws-sdk/client-cognito-identity-provider": "^3.700.0",
-    "@aws-sdk/client-ssm": "^3.700.0",
+    "@aws-sdk/client-cognito-identity-provider": "^3.1093.0",
+    "@aws-sdk/client-ssm": "^3.1093.0",
     "typescript": "^5.7.2"
   }
 }
